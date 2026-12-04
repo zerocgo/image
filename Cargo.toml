@@ -28,7 +28,7 @@ image = {
     "webp",
   ]
 }
-scarf = { git = "https://github.com/ekesti/scarf", rev = "784d0ff" }
+scarf = { git = "https://github.com/ekesti/scarf", rev = "c7617e1" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -48,5 +48,5 @@ wildcard_imports = "warn"
 
 [profile.release]
 strip = "symbols"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
