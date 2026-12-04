@@ -34,6 +34,20 @@ webpBytes, err := image.EncodeNRGBA(thumb, image.FormatWebp{}, 0)
 
 For non-blocking background decoding with `context.Context` cancellation, use `image.DecodeAsync(ctx, rawBytes)`. For zero-copy resizing directly between caller-allocated RGBA8 slices, use `image.ResizeRgbaInto`.
 
+#### Benchmarks
+
+Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, 1024×1024 realistic RGBA image, release `cdylib` with `lto = "thin"`):
+
+| Workload | Native Rust | `zerocgo/image` | Pure Go (stdlib / `x/image`) | Speedup vs Go |
+| --- | ---: | ---: | ---: | ---: |
+| Resize 1024→256 (`Bilinear`) | `527 µs` | `589 µs` (`0 allocs`) | `12.28 ms` (`8.48 MB`) | **20.8×** |
+| Resize 1024→256 (`Lanczos3` vs `CatmullRom`) | `1.63 ms` | `1.68 ms` (`0 allocs`) | `21.76 ms` (`8.55 MB`) | **13.0×** |
+| PNG encode 1024×1024 | `8.73 ms` | `7.58 ms` (`96 B`) | `81.72 ms` (`1.78 MB`) | **10.8×** |
+| PNG decode 1024×1024 | `7.05 ms` | `6.58 ms` (`143 B`) | `29.38 ms` (`4.25 MB`) | **4.5×** |
+| JPEG decode 1024×1024 | `4.62 ms` | `4.84 ms` (`133 B`) | `15.69 ms` (`3.16 MB`) | **3.2×** |
+| WebP decode 1024×1024 | `10.50 ms` | `10.27 ms` (`170 B`) | `27.00 ms` (`4.21 MB`) | **2.6×** |
+| JPEG encode 1024×1024 (`q=85`) | `20.79 ms` | `20.49 ms` (`107 B`) | `33.98 ms` (`4.26 MB`) | **1.7×** |
+
 ### License
 
 [MIT](LICENSE). Made by [Ray](https://github.com/so1ve) & [Ekesti Labs](https://github.com/ekesti) with ♥️
