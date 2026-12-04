@@ -63,9 +63,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          go install mvdan.cc/gofumpt@v0.12.0
           cargo run --release -p codegen
-          gofumpt -w image_gen.go image_abi_test.go
           git diff --exit-code -- image_gen.go image_abi_test.go
 
       - name: Build native cdylib

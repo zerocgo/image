@@ -7,7 +7,6 @@ gen:
 # Verify generated Go bindings are up to date
 gen-check:
     cargo run --release -p codegen
-    gofumpt -w image_gen.go image_abi_test.go
     git diff --exit-code -- image_gen.go image_abi_test.go
 
 # Format Rust, Go, TOML, and Nix sources
