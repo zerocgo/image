@@ -5,8 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
+use ::image::codecs::gif::GifDecoder;
 use ::image::codecs::jpeg::JpegEncoder;
-use ::image::{ColorType, ImageEncoder, ImageFormat, ImageReader, RgbaImage};
+use ::image::codecs::webp::WebPDecoder;
+use ::image::metadata::Orientation as RsOrientation;
+use ::image::{
+    AnimationDecoder, ColorType, Delay, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat,
+    ImageReader, Rgba, RgbaImage, imageops,
+};
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use scarf::OwnedBytes;
@@ -78,9 +84,10 @@ where
 #[allow(clippy::needless_pass_by_value)]
 pub mod image {
     use super::{
-        ColorType, Cursor, FilterType, Image, ImageEncoder, ImageFormat, ImageReader, ImageRef,
-        JpegEncoder, OffloadFuture, OwnedBytes, PixelType, ResizeAlg, ResizeOptions, Resizer,
-        RgbaImage,
+        AnimationDecoder, ColorType, Cursor, Delay, DynamicImage, FilterType, GifDecoder, Image,
+        ImageDecoder, ImageEncoder, ImageFormat, ImageReader, ImageRef, JpegEncoder, OffloadFuture,
+        OwnedBytes, PixelType, ResizeAlg, ResizeOptions, Resizer, Rgba, RgbaImage, RsOrientation,
+        WebPDecoder, imageops,
     };
 
     #[scarf(export)]
@@ -108,6 +115,19 @@ pub mod image {
         Lanczos3,
     }
 
+    #[scarf(export)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Orientation {
+        NoTransforms,
+        Rotate90,
+        Rotate180,
+        Rotate270,
+        FlipHorizontal,
+        FlipVertical,
+        Rotate90FlipH,
+        Rotate270FlipH,
+    }
+
     #[scarf(record)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct ImageInfo {
@@ -116,20 +136,52 @@ pub mod image {
         pub format: Format,
     }
 
+    #[scarf(pod)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FrameMeta {
+        pub width: u32,
+        pub height: u32,
+        pub delay_ms: u32,
+        pub byte_len: usize,
+    }
+
     #[scarf(export)]
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum ImageError {
         Decode(String),
         Encode(String),
         Resize(String),
-        InvalidDimensions { width: u32, height: u32 },
-        BufferTooSmall { need: usize, got: usize },
+        InvalidDimensions {
+            width: u32,
+            height: u32,
+        },
+        CropOutOfBounds {
+            x: u32,
+            y: u32,
+            width: u32,
+            height: u32,
+            image_width: u32,
+            image_height: u32,
+        },
+        FrameOutOfBounds {
+            index: usize,
+            count: usize,
+        },
+        BufferTooSmall {
+            need: usize,
+            got: usize,
+        },
         UnsupportedFormat(String),
     }
 
     #[scarf(object)]
     pub struct Pixmap {
         inner: RgbaImage,
+    }
+
+    #[scarf(object)]
+    pub struct Animation {
+        frames: Vec<(RgbaImage, u32)>,
     }
 
     fn format_from_rs(fmt: Option<ImageFormat>) -> Format {
@@ -145,6 +197,24 @@ pub mod image {
             Some(ImageFormat::Qoi) => Format::Qoi,
             _ => Format::Unknown,
         }
+    }
+
+    fn orientation_from_rs(orientation: RsOrientation) -> Orientation {
+        match orientation {
+            RsOrientation::NoTransforms => Orientation::NoTransforms,
+            RsOrientation::Rotate90 => Orientation::Rotate90,
+            RsOrientation::Rotate180 => Orientation::Rotate180,
+            RsOrientation::Rotate270 => Orientation::Rotate270,
+            RsOrientation::FlipHorizontal => Orientation::FlipHorizontal,
+            RsOrientation::FlipVertical => Orientation::FlipVertical,
+            RsOrientation::Rotate90FlipH => Orientation::Rotate90FlipH,
+            RsOrientation::Rotate270FlipH => Orientation::Rotate270FlipH,
+        }
+    }
+
+    fn delay_to_ms(delay: Delay) -> u32 {
+        let (numer, denom) = delay.numer_denom_ms();
+        numer.checked_div(denom).unwrap_or(numer)
     }
 
     fn resize_alg(filter: ResizeFilter) -> ResizeAlg {
@@ -174,6 +244,22 @@ pub mod image {
         let img = reader
             .decode()
             .map_err(|err| ImageError::Decode(err.to_string()))?;
+        Ok(img.into_rgba8())
+    }
+
+    fn decode_rgba_with_exif(data: &[u8]) -> Result<RgbaImage, ImageError> {
+        let reader = ImageReader::new(Cursor::new(data))
+            .with_guessed_format()
+            .map_err(|err| ImageError::Decode(err.to_string()))?;
+        let mut decoder = reader
+            .into_decoder()
+            .map_err(|err| ImageError::Decode(err.to_string()))?;
+        let orientation = decoder
+            .orientation()
+            .map_err(|err| ImageError::Decode(err.to_string()))?;
+        let mut img = DynamicImage::from_decoder(decoder)
+            .map_err(|err| ImageError::Decode(err.to_string()))?;
+        img.apply_orientation(orientation);
         Ok(img.into_rgba8())
     }
 
@@ -221,6 +307,13 @@ pub mod image {
         pub fn decode(data: &[u8]) -> Result<Self, ImageError> {
             Ok(Self {
                 inner: decode_rgba(data)?,
+            })
+        }
+
+        #[scarf(export)]
+        pub fn decode_with_exif(data: &[u8]) -> Result<Self, ImageError> {
+            Ok(Self {
+                inner: decode_rgba_with_exif(data)?,
             })
         }
 
@@ -295,6 +388,106 @@ pub mod image {
         }
 
         #[scarf(export)]
+        pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Result<Self, ImageError> {
+            if width == 0 || height == 0 {
+                return Err(ImageError::InvalidDimensions { width, height });
+            }
+            let image_width = self.inner.width();
+            let image_height = self.inner.height();
+            let end_x = x.checked_add(width);
+            let end_y = y.checked_add(height);
+            let out_of_bounds = match (end_x, end_y) {
+                (Some(ex), Some(ey)) => ex > image_width || ey > image_height,
+                _ => true,
+            };
+            if out_of_bounds {
+                return Err(ImageError::CropOutOfBounds {
+                    x,
+                    y,
+                    width,
+                    height,
+                    image_width,
+                    image_height,
+                });
+            }
+            let cropped = imageops::crop_imm(&self.inner, x, y, width, height).to_image();
+            Ok(Self { inner: cropped })
+        }
+
+        #[scarf(export)]
+        pub fn rotate90(&self) -> Self {
+            Self {
+                inner: imageops::rotate90(&self.inner),
+            }
+        }
+
+        #[scarf(export)]
+        pub fn rotate180(&self) -> Self {
+            Self {
+                inner: imageops::rotate180(&self.inner),
+            }
+        }
+
+        #[scarf(export)]
+        pub fn rotate270(&self) -> Self {
+            Self {
+                inner: imageops::rotate270(&self.inner),
+            }
+        }
+
+        #[scarf(export)]
+        pub fn flip_horizontal(&self) -> Self {
+            Self {
+                inner: imageops::flip_horizontal(&self.inner),
+            }
+        }
+
+        #[scarf(export)]
+        pub fn flip_vertical(&self) -> Self {
+            Self {
+                inner: imageops::flip_vertical(&self.inner),
+            }
+        }
+
+        #[scarf(export)]
+        pub fn grayscale(&self) -> Self {
+            Self {
+                inner: imageops::grayscale_with_type_alpha::<Rgba<u8>, _>(&self.inner),
+            }
+        }
+
+        #[scarf(export)]
+        pub fn blur(&self, sigma: f32) -> Self {
+            if !sigma.is_normal() || sigma <= 0.0 {
+                return Self {
+                    inner: self.inner.clone(),
+                };
+            }
+            Self {
+                inner: imageops::blur(&self.inner, sigma),
+            }
+        }
+
+        #[scarf(export)]
+        pub fn brighten(&self, value: i32) -> Self {
+            Self {
+                inner: imageops::brighten(&self.inner, value),
+            }
+        }
+
+        #[scarf(export)]
+        pub fn contrast(&self, c: f32) -> Self {
+            if !c.is_finite() {
+                return Self {
+                    inner: self.inner.clone(),
+                };
+            }
+            Self {
+                inner: imageops::contrast(&self.inner, c),
+            }
+        }
+
+        #[scarf(export)]
         pub fn encode(&self, format: Format, quality: u8) -> Result<OwnedBytes, ImageError> {
             let mut out = Vec::new();
             match format {
@@ -365,6 +558,124 @@ pub mod image {
         }
     }
 
+    impl Animation {
+        #[scarf(export)]
+        pub fn decode(data: &[u8]) -> Result<Self, ImageError> {
+            let reader = ImageReader::new(Cursor::new(data))
+                .with_guessed_format()
+                .map_err(|err| ImageError::Decode(err.to_string()))?;
+            match reader.format() {
+                Some(ImageFormat::Gif) => {
+                    let decoder = GifDecoder::new(Cursor::new(data))
+                        .map_err(|err| ImageError::Decode(err.to_string()))?;
+                    let frames = decoder
+                        .into_frames()
+                        .collect_frames()
+                        .map_err(|err| ImageError::Decode(err.to_string()))?;
+                    let decoded = frames
+                        .into_iter()
+                        .map(|frame| {
+                            let delay_ms = delay_to_ms(frame.delay());
+                            (frame.into_buffer(), delay_ms)
+                        })
+                        .collect::<Vec<_>>();
+                    if decoded.is_empty() {
+                        return Err(ImageError::Decode("GIF contains no frames".to_string()));
+                    }
+                    Ok(Self { frames: decoded })
+                }
+                Some(ImageFormat::WebP) => {
+                    let decoder = WebPDecoder::new(Cursor::new(data))
+                        .map_err(|err| ImageError::Decode(err.to_string()))?;
+                    if decoder.has_animation() {
+                        let frames = decoder
+                            .into_frames()
+                            .collect_frames()
+                            .map_err(|err| ImageError::Decode(err.to_string()))?;
+                        let decoded = frames
+                            .into_iter()
+                            .map(|frame| {
+                                let delay_ms = delay_to_ms(frame.delay());
+                                (frame.into_buffer(), delay_ms)
+                            })
+                            .collect::<Vec<_>>();
+                        if !decoded.is_empty() {
+                            return Ok(Self { frames: decoded });
+                        }
+                    }
+                    let img = decode_rgba(data)?;
+                    Ok(Self {
+                        frames: vec![(img, 0)],
+                    })
+                }
+                _ => {
+                    let img = reader
+                        .decode()
+                        .map_err(|err| ImageError::Decode(err.to_string()))?
+                        .into_rgba8();
+                    Ok(Self {
+                        frames: vec![(img, 0)],
+                    })
+                }
+            }
+        }
+
+        #[scarf(export)]
+        pub fn frame_count(&self) -> usize {
+            self.frames.len()
+        }
+
+        #[scarf(export)]
+        pub fn frame_meta(&self, index: usize) -> Result<FrameMeta, ImageError> {
+            let Some((img, delay_ms)) = self.frames.get(index) else {
+                return Err(ImageError::FrameOutOfBounds {
+                    index,
+                    count: self.frames.len(),
+                });
+            };
+            Ok(FrameMeta {
+                width: img.width(),
+                height: img.height(),
+                delay_ms: *delay_ms,
+                byte_len: img.as_raw().len(),
+            })
+        }
+
+        #[scarf(export)]
+        pub fn copy_frame_rgba_into(
+            &self,
+            index: usize,
+            dst: &mut [u8],
+        ) -> Result<usize, ImageError> {
+            let Some((img, _)) = self.frames.get(index) else {
+                return Err(ImageError::FrameOutOfBounds {
+                    index,
+                    count: self.frames.len(),
+                });
+            };
+            let raw = img.as_raw();
+            if dst.len() < raw.len() {
+                return Err(ImageError::BufferTooSmall {
+                    need: raw.len(),
+                    got: dst.len(),
+                });
+            }
+            dst[..raw.len()].copy_from_slice(raw);
+            Ok(raw.len())
+        }
+
+        #[scarf(export)]
+        pub fn frame_pixmap(&self, index: usize) -> Result<Pixmap, ImageError> {
+            let Some((img, _)) = self.frames.get(index) else {
+                return Err(ImageError::FrameOutOfBounds {
+                    index,
+                    count: self.frames.len(),
+                });
+            };
+            Ok(Pixmap { inner: img.clone() })
+        }
+    }
+
     #[scarf(export)]
     pub fn probe(data: &[u8]) -> Result<ImageInfo, ImageError> {
         let reader = ImageReader::new(Cursor::new(data))
@@ -379,6 +690,20 @@ pub mod image {
             height,
             format,
         })
+    }
+
+    #[scarf(export)]
+    pub fn probe_orientation(data: &[u8]) -> Result<Orientation, ImageError> {
+        let reader = ImageReader::new(Cursor::new(data))
+            .with_guessed_format()
+            .map_err(|err| ImageError::Decode(err.to_string()))?;
+        let mut decoder = reader
+            .into_decoder()
+            .map_err(|err| ImageError::Decode(err.to_string()))?;
+        let orientation = decoder
+            .orientation()
+            .map_err(|err| ImageError::Decode(err.to_string()))?;
+        Ok(orientation_from_rs(orientation))
     }
 
     #[scarf(export)]
@@ -410,7 +735,38 @@ pub mod image {
 
 #[cfg(test)]
 mod tests {
-    use super::image::*;
+    use ::image::codecs::gif::GifEncoder;
+    use ::image::{Delay, Frame, Rgba, RgbaImage};
+
+    use super::image::{
+        Animation, Format, ImageError, Orientation, Pixmap, ResizeFilter, probe, probe_orientation,
+    };
+
+    fn inject_jpeg_exif_orientation(jpeg: &[u8], exif_orientation: u16) -> Vec<u8> {
+        assert!(jpeg.len() >= 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8);
+        // Build minimal little-endian TIFF/EXIF APP1 segment with Orientation
+        // tag (0x0112).
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"Exif\0\0");
+        tiff.extend_from_slice(&[0x49, 0x49, 42, 0]); // II + 42 LE
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD entry
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Tag: Orientation
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // Type: SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes()); // Count: 1
+        tiff.extend_from_slice(&exif_orientation.to_le_bytes()); // Value
+        tiff.extend_from_slice(&0u16.to_le_bytes()); // Padding
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // Next IFD offset = 0
+
+        let seg_len = (tiff.len() + 2) as u16;
+        let mut out = Vec::with_capacity(jpeg.len() + tiff.len() + 4);
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(&[0xFF, 0xE1]); // APP1
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(&tiff);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
 
     #[test]
     fn round_trip_png_webp_jpeg_and_resize() {
@@ -436,5 +792,135 @@ mod tests {
         assert_eq!(resized.height(), 8);
         let bytes = resized.rgba_bytes();
         assert_eq!(&bytes[..4], &[20, 120, 220, 255]);
+    }
+
+    #[test]
+    fn crop_transforms_and_filters() {
+        // 3x2 distinct pixels
+        let pixels: Vec<u8> = vec![
+            // y=0: (0,0)=R, (1,0)=G, (2,0)=B
+            255, 0, 0, 128, 0, 255, 0, 200, 0, 0, 255, 255,
+            // y=1: (0,1)=Y, (1,1)=C, (2,1)=M
+            255, 255, 0, 100, 0, 255, 255, 150, 255, 0, 255, 255,
+        ];
+        let pm = Pixmap::from_rgba(3, 2, &pixels).unwrap();
+
+        let cropped = pm.crop(1, 0, 2, 2).unwrap();
+        assert_eq!(cropped.width(), 2);
+        assert_eq!(cropped.height(), 2);
+        assert_eq!(&cropped.rgba_bytes()[..4], &[0, 255, 0, 200]);
+
+        assert!(matches!(
+            pm.crop(2, 0, 2, 1),
+            Err(ImageError::CropOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            pm.crop(0, 0, 0, 1),
+            Err(ImageError::InvalidDimensions { .. })
+        ));
+
+        let r90 = pm.rotate90();
+        assert_eq!((r90.width(), r90.height()), (2, 3));
+        // Original (0,1)=Y moves to top-left (0,0) on 90° clockwise rotation.
+        assert_eq!(&r90.rgba_bytes()[..4], &[255, 255, 0, 100]);
+
+        let r180 = pm.rotate180();
+        assert_eq!((r180.width(), r180.height()), (3, 2));
+        assert_eq!(&r180.rgba_bytes()[..4], &[255, 0, 255, 255]);
+
+        let r270 = pm.rotate270();
+        assert_eq!((r270.width(), r270.height()), (2, 3));
+        assert_eq!(&r270.rgba_bytes()[..4], &[0, 0, 255, 255]);
+
+        let fh = pm.flip_horizontal();
+        assert_eq!(&fh.rgba_bytes()[..4], &[0, 0, 255, 255]);
+
+        let fv = pm.flip_vertical();
+        assert_eq!(&fv.rgba_bytes()[..4], &[255, 255, 0, 100]);
+
+        let gray = pm.grayscale();
+        let gray_bytes = gray.rgba_bytes();
+        assert_eq!(gray_bytes[0], gray_bytes[1]);
+        assert_eq!(gray_bytes[1], gray_bytes[2]);
+        assert_eq!(gray_bytes[3], 128);
+
+        let blurred = pm.blur(1.0);
+        assert_eq!((blurred.width(), blurred.height()), (3, 2));
+        let blurred_zero = pm.blur(0.0);
+        assert_eq!(&*blurred_zero.rgba_bytes(), &pixels[..]);
+
+        let brighter = pm.brighten(20);
+        assert_eq!(brighter.rgba_bytes()[1], 20);
+
+        let contrasted = pm.contrast(10.0);
+        assert_eq!((contrasted.width(), contrasted.height()), (3, 2));
+    }
+
+    #[test]
+    fn exif_orientation_probe_and_decode() {
+        let pixels = vec![10u8; 6 * 4 * 4];
+        let pm = Pixmap::from_rgba(6, 4, &pixels).unwrap();
+        let jpeg = pm.encode(Format::Jpeg, 90).unwrap();
+        assert_eq!(probe_orientation(&jpeg).unwrap(), Orientation::NoTransforms);
+
+        let oriented = inject_jpeg_exif_orientation(&jpeg, 6); // Rotate90
+        assert_eq!(probe_orientation(&oriented).unwrap(), Orientation::Rotate90);
+
+        let decoded = Pixmap::decode_with_exif(&oriented).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (4, 6));
+    }
+
+    #[test]
+    fn animated_gif_and_static_animation_decode() {
+        let frame1 = Frame::from_parts(
+            RgbaImage::from_pixel(4, 3, Rgba([255, 0, 0, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(100, 1),
+        );
+        let frame2 = Frame::from_parts(
+            RgbaImage::from_pixel(4, 3, Rgba([0, 0, 255, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(200, 1),
+        );
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            enc.encode_frames([frame1, frame2]).unwrap();
+        }
+
+        let anim = Animation::decode(&gif_bytes).unwrap();
+        assert_eq!(anim.frame_count(), 2);
+
+        let m0 = anim.frame_meta(0).unwrap();
+        assert_eq!(
+            (m0.width, m0.height, m0.delay_ms, m0.byte_len),
+            (4, 3, 100, 4 * 3 * 4)
+        );
+        let m1 = anim.frame_meta(1).unwrap();
+        assert_eq!(
+            (m1.width, m1.height, m1.delay_ms, m1.byte_len),
+            (4, 3, 200, 4 * 3 * 4)
+        );
+
+        let mut buf = vec![0u8; m1.byte_len];
+        let written = anim.copy_frame_rgba_into(1, &mut buf).unwrap();
+        assert_eq!(written, m1.byte_len);
+        assert_eq!(&buf[..4], &[0, 0, 255, 255]);
+
+        let pm0 = anim.frame_pixmap(0).unwrap();
+        assert_eq!(&pm0.rgba_bytes()[..4], &[255, 0, 0, 255]);
+
+        assert!(matches!(
+            anim.frame_meta(2),
+            Err(ImageError::FrameOutOfBounds { index: 2, count: 2 })
+        ));
+
+        // Static PNG should decode as 1-frame animation with delay 0.
+        let png = pm0.encode(Format::Png, 0).unwrap();
+        let static_anim = Animation::decode(&png).unwrap();
+        assert_eq!(static_anim.frame_count(), 1);
+        assert_eq!(static_anim.frame_meta(0).unwrap().delay_ms, 0);
     }
 }

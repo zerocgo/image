@@ -5,7 +5,7 @@
 
 Zero-`cgo` Go bindings for [`image`](https://github.com/image-rs/image) and [`fast_image_resize`](https://github.com/Cykooz/fast_image_resize) powered by [`scarf`](https://github.com/ekesti/scarf).
 
-Decodes, probes, encodes (`PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `ICO`, `TIFF`, `TGA`, `QOI`), and SIMD-resizes images with `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
+Decodes, probes (dimensions, format, and EXIF orientation), auto-orients, manipulates (`Crop`, `Rotate90/180/270`, `FlipHorizontal/Vertical`, `Grayscale`, `Blur`, `Brighten`, `Contrast`), decodes animated `GIF`/`WebP` frames, encodes (`PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `ICO`, `TIFF`, `TGA`, `QOI`), and SIMD-resizes images with `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
 
 #### Usage
 
@@ -24,12 +24,56 @@ if err != nil {
 	log.Fatal(err)
 }
 
-thumb, err := image.ResizeNRGBA(img, 256, 256, image.ResizeFilterLanczos3{})
+thumb, err := image.ResizeNRGBA(img, 256, 256, image.ResizeFilterLanczos3)
 if err != nil {
 	log.Fatal(err)
 }
 
-webpBytes, err := image.EncodeNRGBA(thumb, image.FormatWebp{}, 0)
+webpBytes, err := image.EncodeNRGBA(thumb, image.FormatWebp, 0)
+```
+
+For streaming stdlib integration, use `image.DecodeReader(r)` and `image.EncodeWriter(w, img, format, quality)`.
+
+For EXIF auto-orientation (e.g. smartphone photos), use `image.ProbeOrientation(rawBytes)` or `image.PixmapDecodeWithExif(rawBytes)`:
+
+```go
+pm, err := image.PixmapDecodeWithExif(jpegBytes)
+if err != nil {
+	log.Fatal(err)
+}
+defer pm.Close()
+
+cropped, err := pm.Crop(0, 0, 512, 512)
+if err != nil {
+	log.Fatal(err)
+}
+defer cropped.Close()
+
+gray := cropped.Grayscale()
+defer gray.Close()
+```
+
+For animated `GIF` and `WebP` frame decoding, use `image.AnimationDecode(rawBytes)`:
+
+```go
+anim, err := image.AnimationDecode(gifBytes)
+if err != nil {
+	log.Fatal(err)
+}
+defer anim.Close()
+
+for i := range anim.FrameCount() {
+	meta, err := anim.FrameMeta(i)
+	if err != nil {
+		log.Fatal(err)
+	}
+	frame, err := anim.FramePixmap(i)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer frame.Close()
+	_ = meta.DelayMs
+}
 ```
 
 For non-blocking background decoding with `context.Context` cancellation, use `image.DecodeAsync(ctx, rawBytes)`. For zero-copy resizing directly between caller-allocated RGBA8 slices, use `image.ResizeRgbaInto`.
