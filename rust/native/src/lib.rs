@@ -6,7 +6,7 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 
 use ::image::codecs::jpeg::JpegEncoder;
-use ::image::{ColorType, DynamicImage, ImageEncoder, ImageFormat, ImageReader, RgbaImage};
+use ::image::{ColorType, ImageEncoder, ImageFormat, ImageReader, RgbaImage};
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use scarf::OwnedBytes;
@@ -78,9 +78,9 @@ where
 #[allow(clippy::needless_pass_by_value)]
 pub mod image {
     use super::{
-        ColorType, Cursor, DynamicImage, FilterType, Image, ImageEncoder, ImageFormat, ImageReader,
-        ImageRef, JpegEncoder, OffloadFuture, OwnedBytes, PixelType, ResizeAlg, ResizeOptions,
-        Resizer, RgbaImage,
+        ColorType, Cursor, FilterType, Image, ImageEncoder, ImageFormat, ImageReader, ImageRef,
+        JpegEncoder, OffloadFuture, OwnedBytes, PixelType, ResizeAlg, ResizeOptions, Resizer,
+        RgbaImage,
     };
 
     #[scarf(export)]
@@ -300,13 +300,17 @@ pub mod image {
             match format {
                 Format::Jpeg => {
                     let q = if quality == 0 { 85 } else { quality.min(100) };
-                    let rgb = DynamicImage::ImageRgba8(self.inner.clone()).into_rgb8();
+                    let raw = self.inner.as_raw();
+                    let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
+                    for px in raw.as_chunks::<4>().0 {
+                        rgb.extend_from_slice(&px[..3]);
+                    }
                     let encoder = JpegEncoder::new_with_quality(&mut out, q);
                     encoder
                         .write_image(
-                            rgb.as_raw(),
-                            rgb.width(),
-                            rgb.height(),
+                            &rgb,
+                            self.inner.width(),
+                            self.inner.height(),
                             ColorType::Rgb8.into(),
                         )
                         .map_err(|err| ImageError::Encode(err.to_string()))?;
