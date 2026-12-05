@@ -13,21 +13,7 @@ license = "MIT"
 
 [workspace.dependencies]
 fast_image_resize = "6"
-image = {
-  version = "0.25",
-  default-features = false,
-  features = [
-    "bmp",
-    "gif",
-    "ico",
-    "jpeg",
-    "png",
-    "qoi",
-    "tga",
-    "tiff",
-    "webp",
-  ]
-}
+image = { version = "0.25", default-features = false }
 scarf = { git = "https://github.com/ekesti/scarf", rev = "f65b122" }
 
 [workspace.lints.clippy]

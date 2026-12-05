@@ -10,9 +10,23 @@ crate-type = ["cdylib", "rlib"]
 name = "zerocgo_image"
 
 [dependencies]
-fast_image_resize = { workspace = true }
+fast_image_resize = { workspace = true, optional = true }
 image = { workspace = true }
 scarf = { workspace = true }
+
+[features]
+default = ["gif", "jpeg", "png", "resize", "webp"]
+bmp = ["image/bmp"]
+full = ["bmp", "gif", "ico", "jpeg", "png", "qoi", "resize", "tga", "tiff", "webp"]
+gif = ["image/gif"]
+ico = ["image/ico"]
+jpeg = ["image/jpeg"]
+png = ["image/png"]
+qoi = ["image/qoi"]
+resize = ["dep:fast_image_resize"]
+tga = ["image/tga"]
+tiff = ["image/tiff"]
+webp = ["image/webp"]
 
 [lints]
 workspace = true

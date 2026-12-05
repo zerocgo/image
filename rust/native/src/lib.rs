@@ -5,15 +5,21 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
+#[cfg(feature = "gif")]
 use ::image::codecs::gif::GifDecoder;
+#[cfg(feature = "jpeg")]
 use ::image::codecs::jpeg::JpegEncoder;
+#[cfg(feature = "webp")]
 use ::image::codecs::webp::WebPDecoder;
 use ::image::metadata::Orientation as RsOrientation;
-use ::image::{
-    AnimationDecoder, ColorType, Delay, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat,
-    ImageReader, Rgba, RgbaImage, imageops,
-};
+#[cfg(any(feature = "gif", feature = "webp"))]
+use ::image::{AnimationDecoder, Delay};
+#[cfg(feature = "jpeg")]
+use ::image::{ColorType, ImageEncoder};
+use ::image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgba, RgbaImage, imageops};
+#[cfg(feature = "resize")]
 use fast_image_resize::images::{Image, ImageRef};
+#[cfg(feature = "resize")]
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use scarf::OwnedBytes;
 
@@ -83,12 +89,20 @@ where
 #[scarf::bridge]
 #[allow(clippy::needless_pass_by_value)]
 pub mod image {
+    #[cfg(feature = "gif")]
+    use super::GifDecoder;
+    #[cfg(feature = "webp")]
+    use super::WebPDecoder;
+    #[cfg(any(feature = "gif", feature = "webp"))]
+    use super::{AnimationDecoder, Delay};
+    #[cfg(feature = "jpeg")]
+    use super::{ColorType, ImageEncoder, JpegEncoder};
     use super::{
-        AnimationDecoder, ColorType, Cursor, Delay, DynamicImage, FilterType, GifDecoder, Image,
-        ImageDecoder, ImageEncoder, ImageFormat, ImageReader, ImageRef, JpegEncoder, OffloadFuture,
-        OwnedBytes, PixelType, ResizeAlg, ResizeOptions, Resizer, Rgba, RgbaImage, RsOrientation,
-        WebPDecoder, imageops,
+        Cursor, DynamicImage, ImageDecoder, ImageFormat, ImageReader, OffloadFuture, OwnedBytes,
+        Rgba, RgbaImage, RsOrientation, imageops,
     };
+    #[cfg(feature = "resize")]
+    use super::{FilterType, Image, ImageRef, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
     #[scarf(export)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,11 +226,13 @@ pub mod image {
         }
     }
 
+    #[cfg(any(feature = "gif", feature = "webp"))]
     fn delay_to_ms(delay: Delay) -> u32 {
         let (numer, denom) = delay.numer_denom_ms();
         numer.checked_div(denom).unwrap_or(numer)
     }
 
+    #[cfg(feature = "resize")]
     fn resize_alg(filter: ResizeFilter) -> ResizeAlg {
         match filter {
             ResizeFilter::Nearest => ResizeAlg::Nearest,
@@ -263,6 +279,7 @@ pub mod image {
         Ok(img.into_rgba8())
     }
 
+    #[cfg(feature = "resize")]
     fn resize_rgba_slices(
         src: &[u8],
         src_width: u32,
@@ -300,6 +317,22 @@ pub mod image {
             )
             .map_err(|err| ImageError::Resize(err.to_string()))?;
         Ok(dst_need)
+    }
+
+    #[cfg(not(feature = "resize"))]
+    #[allow(clippy::too_many_arguments)]
+    fn resize_rgba_slices(
+        _src: &[u8],
+        _src_width: u32,
+        _src_height: u32,
+        _dst_width: u32,
+        _dst_height: u32,
+        _filter: ResizeFilter,
+        _dst: &mut [u8],
+    ) -> Result<usize, ImageError> {
+        Err(ImageError::Resize(
+            "zerocgo-image built without `resize` feature".to_string(),
+        ))
     }
 
     impl Pixmap {
@@ -489,72 +522,168 @@ pub mod image {
 
         #[scarf(export)]
         pub fn encode(&self, format: Format, quality: u8) -> Result<OwnedBytes, ImageError> {
-            let mut out = Vec::new();
+            let _ = quality;
             match format {
                 Format::Jpeg => {
-                    let q = if quality == 0 { 85 } else { quality.min(100) };
-                    let raw = self.inner.as_raw();
-                    let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
-                    for px in raw.as_chunks::<4>().0 {
-                        rgb.extend_from_slice(&px[..3]);
+                    #[cfg(feature = "jpeg")]
+                    {
+                        let mut out = Vec::new();
+                        let q = if quality == 0 { 85 } else { quality.min(100) };
+                        let raw = self.inner.as_raw();
+                        let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
+                        for px in raw.as_chunks::<4>().0 {
+                            rgb.extend_from_slice(&px[..3]);
+                        }
+                        let encoder = JpegEncoder::new_with_quality(&mut out, q);
+                        encoder
+                            .write_image(
+                                &rgb,
+                                self.inner.width(),
+                                self.inner.height(),
+                                ColorType::Rgb8.into(),
+                            )
+                            .map_err(|err| ImageError::Encode(err.to_string()))?;
+                        Ok(OwnedBytes::from(out))
                     }
-                    let encoder = JpegEncoder::new_with_quality(&mut out, q);
-                    encoder
-                        .write_image(
-                            &rgb,
-                            self.inner.width(),
-                            self.inner.height(),
-                            ColorType::Rgb8.into(),
-                        )
-                        .map_err(|err| ImageError::Encode(err.to_string()))?;
+                    #[cfg(not(feature = "jpeg"))]
+                    {
+                        Err(ImageError::UnsupportedFormat(
+                            "zerocgo-image built without `jpeg` feature".to_string(),
+                        ))
+                    }
                 }
                 Format::Png => {
-                    self.inner
-                        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
-                        .map_err(|err| ImageError::Encode(err.to_string()))?;
+                    #[cfg(feature = "png")]
+                    {
+                        let mut out = Vec::new();
+                        self.inner
+                            .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+                            .map_err(|err| ImageError::Encode(err.to_string()))?;
+                        Ok(OwnedBytes::from(out))
+                    }
+                    #[cfg(not(feature = "png"))]
+                    {
+                        Err(ImageError::UnsupportedFormat(
+                            "zerocgo-image built without `png` feature".to_string(),
+                        ))
+                    }
                 }
                 Format::Webp => {
-                    self.inner
-                        .write_to(&mut Cursor::new(&mut out), ImageFormat::WebP)
-                        .map_err(|err| ImageError::Encode(err.to_string()))?;
+                    #[cfg(feature = "webp")]
+                    {
+                        let mut out = Vec::new();
+                        self.inner
+                            .write_to(&mut Cursor::new(&mut out), ImageFormat::WebP)
+                            .map_err(|err| ImageError::Encode(err.to_string()))?;
+                        Ok(OwnedBytes::from(out))
+                    }
+                    #[cfg(not(feature = "webp"))]
+                    {
+                        Err(ImageError::UnsupportedFormat(
+                            "zerocgo-image built without `webp` feature".to_string(),
+                        ))
+                    }
                 }
                 Format::Bmp => {
-                    self.inner
-                        .write_to(&mut Cursor::new(&mut out), ImageFormat::Bmp)
-                        .map_err(|err| ImageError::Encode(err.to_string()))?;
+                    #[cfg(feature = "bmp")]
+                    {
+                        let mut out = Vec::new();
+                        self.inner
+                            .write_to(&mut Cursor::new(&mut out), ImageFormat::Bmp)
+                            .map_err(|err| ImageError::Encode(err.to_string()))?;
+                        Ok(OwnedBytes::from(out))
+                    }
+                    #[cfg(not(feature = "bmp"))]
+                    {
+                        Err(ImageError::UnsupportedFormat(
+                            "zerocgo-image built without `bmp` feature".to_string(),
+                        ))
+                    }
                 }
                 Format::Gif => {
-                    self.inner
-                        .write_to(&mut Cursor::new(&mut out), ImageFormat::Gif)
-                        .map_err(|err| ImageError::Encode(err.to_string()))?;
+                    #[cfg(feature = "gif")]
+                    {
+                        let mut out = Vec::new();
+                        self.inner
+                            .write_to(&mut Cursor::new(&mut out), ImageFormat::Gif)
+                            .map_err(|err| ImageError::Encode(err.to_string()))?;
+                        Ok(OwnedBytes::from(out))
+                    }
+                    #[cfg(not(feature = "gif"))]
+                    {
+                        Err(ImageError::UnsupportedFormat(
+                            "zerocgo-image built without `gif` feature".to_string(),
+                        ))
+                    }
                 }
                 Format::Ico => {
-                    self.inner
-                        .write_to(&mut Cursor::new(&mut out), ImageFormat::Ico)
-                        .map_err(|err| ImageError::Encode(err.to_string()))?;
+                    #[cfg(feature = "ico")]
+                    {
+                        let mut out = Vec::new();
+                        self.inner
+                            .write_to(&mut Cursor::new(&mut out), ImageFormat::Ico)
+                            .map_err(|err| ImageError::Encode(err.to_string()))?;
+                        Ok(OwnedBytes::from(out))
+                    }
+                    #[cfg(not(feature = "ico"))]
+                    {
+                        Err(ImageError::UnsupportedFormat(
+                            "zerocgo-image built without `ico` feature".to_string(),
+                        ))
+                    }
                 }
                 Format::Tiff => {
-                    self.inner
-                        .write_to(&mut Cursor::new(&mut out), ImageFormat::Tiff)
-                        .map_err(|err| ImageError::Encode(err.to_string()))?;
+                    #[cfg(feature = "tiff")]
+                    {
+                        let mut out = Vec::new();
+                        self.inner
+                            .write_to(&mut Cursor::new(&mut out), ImageFormat::Tiff)
+                            .map_err(|err| ImageError::Encode(err.to_string()))?;
+                        Ok(OwnedBytes::from(out))
+                    }
+                    #[cfg(not(feature = "tiff"))]
+                    {
+                        Err(ImageError::UnsupportedFormat(
+                            "zerocgo-image built without `tiff` feature".to_string(),
+                        ))
+                    }
                 }
                 Format::Tga => {
-                    self.inner
-                        .write_to(&mut Cursor::new(&mut out), ImageFormat::Tga)
-                        .map_err(|err| ImageError::Encode(err.to_string()))?;
+                    #[cfg(feature = "tga")]
+                    {
+                        let mut out = Vec::new();
+                        self.inner
+                            .write_to(&mut Cursor::new(&mut out), ImageFormat::Tga)
+                            .map_err(|err| ImageError::Encode(err.to_string()))?;
+                        Ok(OwnedBytes::from(out))
+                    }
+                    #[cfg(not(feature = "tga"))]
+                    {
+                        Err(ImageError::UnsupportedFormat(
+                            "zerocgo-image built without `tga` feature".to_string(),
+                        ))
+                    }
                 }
                 Format::Qoi => {
-                    self.inner
-                        .write_to(&mut Cursor::new(&mut out), ImageFormat::Qoi)
-                        .map_err(|err| ImageError::Encode(err.to_string()))?;
+                    #[cfg(feature = "qoi")]
+                    {
+                        let mut out = Vec::new();
+                        self.inner
+                            .write_to(&mut Cursor::new(&mut out), ImageFormat::Qoi)
+                            .map_err(|err| ImageError::Encode(err.to_string()))?;
+                        Ok(OwnedBytes::from(out))
+                    }
+                    #[cfg(not(feature = "qoi"))]
+                    {
+                        Err(ImageError::UnsupportedFormat(
+                            "zerocgo-image built without `qoi` feature".to_string(),
+                        ))
+                    }
                 }
-                Format::Unknown => {
-                    return Err(ImageError::UnsupportedFormat(
-                        "cannot encode Format::Unknown".to_string(),
-                    ));
-                }
+                Format::Unknown => Err(ImageError::UnsupportedFormat(
+                    "cannot encode Format::Unknown".to_string(),
+                )),
             }
-            Ok(OwnedBytes::from(out))
         }
     }
 
@@ -565,6 +694,7 @@ pub mod image {
                 .with_guessed_format()
                 .map_err(|err| ImageError::Decode(err.to_string()))?;
             match reader.format() {
+                #[cfg(feature = "gif")]
                 Some(ImageFormat::Gif) => {
                     let decoder = GifDecoder::new(Cursor::new(data))
                         .map_err(|err| ImageError::Decode(err.to_string()))?;
@@ -584,6 +714,7 @@ pub mod image {
                     }
                     Ok(Self { frames: decoded })
                 }
+                #[cfg(feature = "webp")]
                 Some(ImageFormat::WebP) => {
                     let decoder = WebPDecoder::new(Cursor::new(data))
                         .map_err(|err| ImageError::Decode(err.to_string()))?;

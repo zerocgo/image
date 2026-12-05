@@ -76,8 +76,7 @@ func TestEncodeProbeDecodeFormats(t *testing.T) {
 		zimage.FormatPng,
 		zimage.FormatWebp,
 		zimage.FormatJpeg,
-		zimage.FormatQoi,
-		zimage.FormatBmp,
+		zimage.FormatGif,
 	} {
 		encoded, err := zimage.EncodeNRGBA(src, format, 92)
 		if err != nil {
@@ -98,8 +97,16 @@ func TestEncodeProbeDecodeFormats(t *testing.T) {
 			t.Fatalf("DecodeNRGBA(%v) bounds = %v", format, decoded.Bounds())
 		}
 		got := decoded.NRGBAAt(6, 4)
-		if format != zimage.FormatJpeg && got != (color.NRGBA{R: 30, G: 150, B: 240, A: 255}) {
+		if format != zimage.FormatJpeg && format != zimage.FormatGif && got != (color.NRGBA{R: 30, G: 150, B: 240, A: 255}) {
 			t.Fatalf("pixel mismatch for %v: got %+v", format, got)
+		}
+	}
+
+	// Non-default optional formats return a typed UnsupportedFormat error when disabled.
+	if _, err := zimage.EncodeNRGBA(src, zimage.FormatTiff, 0); err != nil {
+		var unsup zimage.ImageErrorUnsupportedFormat
+		if !errors.As(err, &unsup) {
+			t.Fatalf("expected ImageErrorUnsupportedFormat for FormatTiff, got %T %v", err, err)
 		}
 	}
 }
