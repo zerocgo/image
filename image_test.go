@@ -11,7 +11,7 @@ import (
 	"os"
 	"testing"
 
-	scarf "github.com/ekesti/scarf/runtime"
+	"github.com/ekesti/scarf"
 	zimage "github.com/zerocgo/image"
 )
 
